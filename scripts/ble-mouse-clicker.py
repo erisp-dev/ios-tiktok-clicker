@@ -62,6 +62,37 @@ HID_REPORT_MAP = [
 ]
 
 
+AGENT_IFACE = "org.bluez.Agent1"
+AGENT_MANAGER_IFACE = "org.bluez.AgentManager1"
+
+
+class AutoPairAgent(dbus.service.Object):
+    PATH = "/org/streamtap/agent"
+
+    def __init__(self, bus):
+        super().__init__(bus, self.PATH)
+
+    @dbus.service.method(AGENT_IFACE, in_signature="", out_signature="")
+    def Release(self):
+        pass
+
+    @dbus.service.method(AGENT_IFACE, in_signature="os", out_signature="")
+    def AuthorizeService(self, device, uuid):
+        print(f"Auto-authorized service {uuid} for {device}", flush=True)
+
+    @dbus.service.method(AGENT_IFACE, in_signature="ou", out_signature="")
+    def RequestConfirmation(self, device, passkey):
+        print(f"Auto-confirmed pairing for {device} (passkey {passkey:06d})", flush=True)
+
+    @dbus.service.method(AGENT_IFACE, in_signature="o", out_signature="")
+    def RequestAuthorization(self, device):
+        print(f"Auto-authorized device {device}", flush=True)
+
+    @dbus.service.method(AGENT_IFACE, in_signature="", out_signature="")
+    def Cancel(self):
+        pass
+
+
 class Advertisement(dbus.service.Object):
     PATH_BASE = "/org/streamtap/advertisement"
 
@@ -74,11 +105,10 @@ class Advertisement(dbus.service.Object):
         return {
             LE_ADVERTISEMENT_IFACE: {
                 "Type": "peripheral",
-                "LocalName": dbus.String("StreamTap Mouse"),
+                "LocalName": dbus.String("StreamTap"),
                 "ServiceUUIDs": dbus.Array(["1812"], signature="s"),
                 "Appearance": dbus.UInt16(0x03C2),  # HID Mouse
                 "Discoverable": dbus.Boolean(True),
-                "Includes": dbus.Array(["tx-power"], signature="s"),
             }
         }
 
@@ -272,6 +302,9 @@ class BLEMouseServer:
             self.bus.get_object(BLUEZ_SERVICE_NAME, self.adapter_path), DBUS_PROP_IFACE
         )
         adapter_props.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True))
+        adapter_props.Set("org.bluez.Adapter1", "Alias", dbus.String("StreamTap"))
+        adapter_props.Set("org.bluez.Adapter1", "DiscoverableTimeout", dbus.UInt32(0))
+        adapter_props.Set("org.bluez.Adapter1", "PairableTimeout", dbus.UInt32(0))
         adapter_props.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(True))
         adapter_props.Set("org.bluez.Adapter1", "Discoverable", dbus.Boolean(True))
 
@@ -284,10 +317,10 @@ class BLEMouseServer:
         hid.add_characteristic(Characteristic(self.bus, 2, "2A4C", ["write-without-response"], hid, [0x00]))
         hid.add_characteristic(Characteristic(self.bus, 3, "2A4E", ["read", "write-without-response"], hid, [0x01]))
         self.report_chrc = Characteristic(
-            self.bus, 4, "2A4D", ["read", "notify"], hid, [0x00, 0x00, 0x00]
+            self.bus, 4, "2A4D", ["encrypt-read", "notify"], hid, [0x00, 0x00, 0x00]
         )
         self.report_chrc.add_descriptor(
-            Descriptor(self.bus, 0, "2908", ["read"], self.report_chrc, [0x01, 0x01])
+            Descriptor(self.bus, 0, "2908", ["encrypt-read"], self.report_chrc, [0x01, 0x01])
         )
         self.report_chrc.on_notify_change = self._on_notify_change
         hid.add_characteristic(self.report_chrc)
@@ -306,6 +339,7 @@ class BLEMouseServer:
         self.app.add_service(dis)
 
         self.adv = Advertisement(self.bus, 0)
+        self.agent = AutoPairAgent(self.bus)
 
     def _find_adapter(self):
         om = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE_NAME, "/"), DBUS_OM_IFACE)
@@ -320,6 +354,16 @@ class BLEMouseServer:
             GLib.idle_add(self.on_status_change, connected)
 
     def register(self):
+        try:
+            agent_mgr = dbus.Interface(
+                self.bus.get_object(BLUEZ_SERVICE_NAME, "/org/bluez"), AGENT_MANAGER_IFACE
+            )
+            agent_mgr.RegisterAgent(self.agent.PATH, "NoInputNoOutput")
+            agent_mgr.RequestDefaultAgent(self.agent.PATH)
+            print("Auto-pair Bluetooth agent registered!", flush=True)
+        except Exception as e:
+            print(f"Agent note (desktop agent already active): {e}", flush=True)
+
         gatt_mgr = dbus.Interface(
             self.bus.get_object(BLUEZ_SERVICE_NAME, self.adapter_path), GATT_MANAGER_IFACE
         )
@@ -345,6 +389,21 @@ class BLEMouseServer:
         dy = max(-127, min(127, int(dy))) & 0xFF
         GLib.idle_add(self.report_chrc.send_report, [0x00, dx, dy])
 
+    def auto_center(self, on_done=None):
+        """Sweeps cursor to top-left (0,0) then moves directly to screen center."""
+        def _seq():
+            # Reset to top-left corner
+            for _ in range(10):
+                self.move(-120, -120)
+                time.sleep(0.015)
+            # Move to center of iPhone screen
+            for _ in range(4):
+                self.move(52, 95)
+                time.sleep(0.015)
+            if on_done:
+                GLib.idle_add(on_done)
+        threading.Thread(target=_seq, daemon=True).start()
+
     def single_click(self):
         def _tap():
             GLib.idle_add(self.report_chrc.send_report, [0x01, 0x00, 0x00])
@@ -354,15 +413,21 @@ class BLEMouseServer:
         threading.Thread(target=_tap, daemon=True).start()
 
     def _click_loop(self):
+        jiggle_dir = 1
         while True:
             if self.running_clicker and self.connected:
-                interval = max(0.015, 1.0 / max(1, self.cps))
-                hold = min(0.008, interval * 0.4)
-                GLib.idle_add(self.report_chrc.send_report, [0x01, 0x00, 0x00])
+                interval = max(0.010, 1.0 / max(1, self.cps))
+                hold = min(0.006, interval * 0.4)
+                # Micro-jiggle 1px every 40 clicks so iOS pointer never auto-hides or sleeps
+                dx = 0
+                if self.click_count > 0 and self.click_count % 40 == 0:
+                    dx = jiggle_dir & 0xFF
+                    jiggle_dir = -jiggle_dir
+                GLib.idle_add(self.report_chrc.send_report, [0x01, dx, 0x00])
                 time.sleep(hold)
                 GLib.idle_add(self.report_chrc.send_report, [0x00, 0x00, 0x00])
                 self.click_count += 1
-                time.sleep(max(0.006, interval - hold))
+                time.sleep(max(0.004, interval - hold))
             else:
                 time.sleep(0.05)
 
@@ -371,7 +436,7 @@ class StreamTapWindow(Gtk.Window):
     def __init__(self, server: BLEMouseServer):
         super().__init__(title="StreamTap BLE Mouse — Real TikTok Auto-Clicker")
         self.server = server
-        self.set_default_size(390, 440)
+        self.set_default_size(400, 500)
         self.set_resizable(False)
         self.set_border_width(16)
 
@@ -383,6 +448,7 @@ class StreamTapWindow(Gtk.Window):
         .status-wait { background: #181D2B; color: #FFB020; border-radius: 10px; padding: 10px; font-weight: 700; }
         .status-ok { background: #112A22; color: #2CE684; border-radius: 10px; padding: 10px; font-weight: 700; }
         .counter { font-family: monospace; font-size: 22px; font-weight: 800; color: #FFFFFF; }
+        .auto-btn { background: #FF8A00; color: #0B0D14; font-size: 13px; font-weight: 900; border-radius: 10px; padding: 10px; border: none; }
         .start-btn { background: #19C37D; color: #FFFFFF; font-size: 14px; font-weight: 800; border-radius: 10px; padding: 10px; border: none; }
         .stop-btn { background: #FF335C; color: #FFFFFF; font-size: 14px; font-weight: 800; border-radius: 10px; padding: 10px; border: none; }
         .dpad-btn { background: #1E2436; color: #FFFFFF; font-weight: 700; border-radius: 8px; padding: 8px; border: none; }
@@ -416,6 +482,11 @@ class StreamTapWindow(Gtk.Window):
         self.count_lbl.get_style_context().add_class("counter")
         vbox.pack_start(self.count_lbl, False, False, 0)
 
+        self.auto_btn = Gtk.Button(label="⚡  AUTO-AIM CENTER & START TURBO")
+        self.auto_btn.get_style_context().add_class("auto-btn")
+        self.auto_btn.connect("clicked", self.on_auto_turbo)
+        vbox.pack_start(self.auto_btn, False, False, 0)
+
         self.start_btn = Gtk.Button(label="▶  START AUTO-CLICKER  (Space)")
         self.start_btn.get_style_context().add_class("start-btn")
         self.start_btn.connect("clicked", self.on_toggle)
@@ -424,7 +495,7 @@ class StreamTapWindow(Gtk.Window):
         self.spd_lbl = Gtk.Label(label="Speed: 35 CPS (Fast)")
         vbox.pack_start(self.spd_lbl, False, False, 0)
 
-        adj = Gtk.Adjustment(value=35, lower=5, upper=60, step_increment=1, page_increment=5)
+        adj = Gtk.Adjustment(value=40, lower=5, upper=100, step_increment=1, page_increment=5)
         scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj)
         scale.set_draw_value(False)
         scale.connect("value-changed", self.on_speed_change)
@@ -470,6 +541,13 @@ class StreamTapWindow(Gtk.Window):
             ctx.add_class("status-wait")
             self.status_lbl.set_text("Waiting for iPhone → Settings → Bluetooth → 'StreamTap Mouse'")
         return False
+
+    def on_auto_turbo(self, _widget=None):
+        def _after_center():
+            if not self.server.running_clicker:
+                self.on_toggle()
+            return False
+        self.server.auto_center(on_done=_after_center)
 
     def on_toggle(self, _widget=None):
         self.server.running_clicker = not self.server.running_clicker
