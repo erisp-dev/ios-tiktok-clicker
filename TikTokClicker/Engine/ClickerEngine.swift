@@ -73,6 +73,13 @@ final class ClickerEngine: ObservableObject {
         }
     }
 
+    /// Keeps the clicker running when switching to other apps via silent audio keepalive.
+    @Published var runInBackground: Bool = true {
+        didSet {
+            updateBackgroundKeepAlive()
+        }
+    }
+
     /// Total dispatched actions (taps or scrolls) in the current session.
     @Published var actionCount: Int = 0
 
@@ -89,6 +96,7 @@ final class ClickerEngine: ObservableObject {
     // MARK: - Internal References
 
     weak var webView: WKWebView?
+    private let backgroundKeepAlive = BackgroundKeepAlive()
     private var scheduledScrollWorkItem: DispatchWorkItem?
     private var savedNormalIntervalMs: Double = ClickerDefaults.defaultTapIntervalMs
     private var savedNormalJitterMs: Double = ClickerDefaults.defaultTapJitterMs
@@ -139,6 +147,7 @@ final class ClickerEngine: ObservableObject {
         recentTapBatches.removeAll()
         currentCPS = 0
         updateIdleTimer()
+        updateBackgroundKeepAlive()
         startActiveLoop()
     }
 
@@ -148,6 +157,7 @@ final class ClickerEngine: ObservableObject {
         currentCPS = 0
         recentTapBatches.removeAll()
         updateIdleTimer()
+        updateBackgroundKeepAlive()
     }
 
     func resetCounter() {
@@ -157,7 +167,7 @@ final class ClickerEngine: ObservableObject {
     }
 
     func handleAppBackgrounded() {
-        if isRunning {
+        if isRunning && !runInBackground {
             stop()
         }
     }
@@ -194,10 +204,18 @@ final class ClickerEngine: ObservableObject {
         webView?.load(URLRequest(url: ClickerDefaults.tiktokURL))
     }
 
-    // MARK: - Idle Timer
+    // MARK: - Idle Timer & Background Keepalive
 
     private func updateIdleTimer() {
         UIApplication.shared.isIdleTimerDisabled = isRunning && keepScreenAwake
+    }
+
+    private func updateBackgroundKeepAlive() {
+        if isRunning && runInBackground {
+            backgroundKeepAlive.start()
+        } else {
+            backgroundKeepAlive.stop()
+        }
     }
 
     // MARK: - Active Loop Management

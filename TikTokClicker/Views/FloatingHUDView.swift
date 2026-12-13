@@ -261,6 +261,15 @@ struct FloatingHUDView: View {
                     engine.keepScreenAwake.toggle()
                 }
 
+                toggleChip(
+                    icon: "arrow.triangle.2.circlepath",
+                    label: "BG",
+                    isActive: engine.runInBackground,
+                    activeColor: .cyan
+                ) {
+                    engine.runInBackground.toggle()
+                }
+
                 Spacer(minLength: 2)
 
                 iconButton("chevron.left", disabled: !engine.canGoBack) {
