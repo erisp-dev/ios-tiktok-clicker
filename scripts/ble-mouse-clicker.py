@@ -30,11 +30,12 @@ GATT_CHRC_IFACE = "org.bluez.GattCharacteristic1"
 GATT_DESC_IFACE = "org.bluez.GattDescriptor1"
 LE_ADVERTISEMENT_IFACE = "org.bluez.LEAdvertisement1"
 
-# Pure standard 4-byte HID Mouse Report Descriptor (Buttons, X, Y, Wheel — Report ID 0)
+# Apple-spec 4-byte HID Mouse Report Descriptor (Report ID 1: Buttons, X, Y, Wheel)
 HID_REPORT_MAP = [
     0x05, 0x01,  # Usage Page (Generic Desktop)
     0x09, 0x02,  # Usage (Mouse)
     0xA1, 0x01,  # Collection (Application)
+    0x85, 0x01,  #   Report ID (1)
     0x09, 0x01,  #   Usage (Pointer)
     0xA1, 0x00,  #   Collection (Physical)
     0x05, 0x09,  #     Usage Page (Buttons)
@@ -323,7 +324,7 @@ class BLEMouseServer:
             self.bus, 4, "2A4D", ["read", "notify"], hid, [0x00, 0x00, 0x00, 0x00]
         )
         self.report_chrc.add_descriptor(
-            Descriptor(self.bus, 0, "2908", ["read"], self.report_chrc, [0x00, 0x01])
+            Descriptor(self.bus, 0, "2908", ["read"], self.report_chrc, [0x01, 0x01])
         )
         self.report_chrc.on_notify_change = self._on_notify_change
         hid.add_characteristic(self.report_chrc)
@@ -434,10 +435,12 @@ class BLEMouseServer:
         jiggle_dir = 1
         while True:
             if self.running_clicker and self.connected:
-                interval = max(0.010, 1.0 / max(1, self.cps))
-                hold = min(0.008, interval * 0.4)
+                # iOS BLE HID connection interval is ~15ms; keep down & up >= 22ms each
+                # so BlueZ never coalesces DOWN+UP into the same BLE frame.
+                interval = max(0.044, 1.0 / max(1, self.cps))
+                hold = max(0.022, min(0.030, interval * 0.45))
                 dx = 0
-                if self.click_count > 0 and self.click_count % 40 == 0:
+                if self.click_count > 0 and self.click_count % 20 == 0:
                     dx = jiggle_dir & 0xFF
                     jiggle_dir = -jiggle_dir
                 GLib.idle_add(self.report_chrc.send_report, [0x01, dx, 0x00, 0x00])
@@ -446,7 +449,7 @@ class BLEMouseServer:
                 GLib.idle_add(self.report_chrc.send_report, [0x00, 0x00, 0x00, 0x00])
                 GLib.idle_add(self.boot_chrc.send_report, [0x00, 0x00, 0x00])
                 self.click_count += 1
-                time.sleep(max(0.004, interval - hold))
+                time.sleep(max(0.022, interval - hold))
             else:
                 time.sleep(0.05)
 
@@ -511,10 +514,10 @@ class StreamTapWindow(Gtk.Window):
         self.start_btn.connect("clicked", self.on_toggle)
         vbox.pack_start(self.start_btn, False, False, 0)
 
-        self.spd_lbl = Gtk.Label(label="Speed: 35 CPS (Fast)")
+        self.spd_lbl = Gtk.Label(label="Speed: 20 CPS (BLE Max)")
         vbox.pack_start(self.spd_lbl, False, False, 0)
 
-        adj = Gtk.Adjustment(value=40, lower=5, upper=100, step_increment=1, page_increment=5)
+        adj = Gtk.Adjustment(value=20, lower=2, upper=22, step_increment=1, page_increment=2)
         scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj)
         scale.set_draw_value(False)
         scale.connect("value-changed", self.on_speed_change)
@@ -583,7 +586,7 @@ class StreamTapWindow(Gtk.Window):
     def on_speed_change(self, scale):
         v = int(scale.get_value())
         self.server.cps = v
-        tag = "⚡ MAX TURBO" if v >= 50 else ("Fast" if v >= 20 else "Human")
+        tag = "⚡ BLE MAX" if v >= 18 else ("Fast" if v >= 10 else "Human")
         self.spd_lbl.set_text(f"Speed: {v} CPS ({tag})")
 
     def on_key_press(self, _widget, event):
