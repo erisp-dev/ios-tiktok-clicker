@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WebKit
 
 struct WebViewContainer: UIViewRepresentable {
@@ -16,6 +17,7 @@ struct WebViewContainer: UIViewRepresentable {
         configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.allowsAirPlayForMediaPlayback = true
         configuration.allowsPictureInPictureMediaPlayback = true
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
 
         // Weak bridge avoids WKUserContentController retain cycle.
         let userContentController = WKUserContentController()
@@ -23,11 +25,11 @@ struct WebViewContainer: UIViewRepresentable {
             WeakScriptMessageHandler(delegate: context.coordinator),
             name: ClickerEngine.statsHandlerName
         )
-        // Suppress TikTok's "Open in TikTok App" blocking popups so web Live works cleanly.
+        // Only hide the "Open in App" nag bar; never touch login modals.
         let dismissBannerJS = """
         (function() {
           var css = document.createElement('style');
-          css.textContent = '[data-e2e="launch-app-banner"], [class*="DivBottomBanner"], [class*="OpenAppBanner"] { display: none !important; }';
+          css.textContent = '[data-e2e="launch-app-banner"] { display: none !important; }';
           (document.head || document.documentElement).appendChild(css);
         })();
         """
@@ -84,6 +86,7 @@ struct WebViewContainer: UIViewRepresentable {
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         private let engine: ClickerEngine
+        private var popupWebViews: [WKWebView] = []
 
         init(engine: ClickerEngine) {
             self.engine = engine
@@ -103,6 +106,26 @@ struct WebViewContainer: UIViewRepresentable {
                 Task { @MainActor in
                     engine.recordTapBatch(delta)
                 }
+            }
+        }
+
+        // Block TikTok native app deep-link / App Store redirects that cause blank screens.
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let url = navigationAction.request.url, let scheme = url.scheme?.lowercased() else {
+                decisionHandler(.allow)
+                return
+            }
+
+            let allowedSchemes: Set<String> = ["http", "https", "about", "blob", "data"]
+            if allowedSchemes.contains(scheme) {
+                decisionHandler(.allow)
+            } else {
+                // Cancel tiktok://, snssdk1233://, itms-apps://, etc.
+                decisionHandler(.cancel)
             }
         }
 
@@ -139,17 +162,54 @@ struct WebViewContainer: UIViewRepresentable {
             }
         }
 
-        // Keep target="_blank" popups (e.g., OAuth/login links) inside the same WebView.
+        // Proper child WKWebView for OAuth / TikTok login popups (preserves window.opener & postMessage).
         func webView(
             _ webView: WKWebView,
             createWebViewWith configuration: WKWebViewConfiguration,
             for navigationAction: WKNavigationAction,
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
-            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-                webView.load(URLRequest(url: url))
+            let popup = WKWebView(frame: webView.bounds, configuration: configuration)
+            popup.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            popup.customUserAgent = webView.customUserAgent
+            popup.navigationDelegate = self
+            popup.uiDelegate = self
+            popup.backgroundColor = .black
+            popup.scrollView.backgroundColor = .black
+
+            // Close button overlay so user can dismiss stuck login popups anytime.
+            let closeBtn = UIButton(type: .system)
+            closeBtn.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
+            closeBtn.tintColor = .white
+            closeBtn.backgroundColor = UIColor.black.withAlphaComponent(0.65)
+            closeBtn.layer.cornerRadius = 18
+            closeBtn.translatesAutoresizingMaskIntoConstraints = false
+            closeBtn.addTarget(self, action: #selector(closeTopPopup), for: .touchUpInside)
+            popup.addSubview(closeBtn)
+
+            NSLayoutConstraint.activate([
+                closeBtn.topAnchor.constraint(equalTo: popup.safeAreaLayoutGuide.topAnchor, constant: 12),
+                closeBtn.trailingAnchor.constraint(equalTo: popup.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+                closeBtn.widthAnchor.constraint(equalToConstant: 36),
+                closeBtn.heightAnchor.constraint(equalToConstant: 36),
+            ])
+
+            webView.addSubview(popup)
+            popupWebViews.append(popup)
+            return popup
+        }
+
+        func webViewDidClose(_ webView: WKWebView) {
+            if let index = popupWebViews.firstIndex(of: webView) {
+                popupWebViews.remove(at: index)
+                webView.removeFromSuperview()
             }
-            return nil
+        }
+
+        @objc private func closeTopPopup() {
+            if let popup = popupWebViews.popLast() {
+                popup.removeFromSuperview()
+            }
         }
     }
 }
