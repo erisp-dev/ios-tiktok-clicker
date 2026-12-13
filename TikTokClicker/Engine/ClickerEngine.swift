@@ -80,6 +80,9 @@ final class ClickerEngine: ObservableObject {
         }
     }
 
+    /// Switches between Mobile Safari and Desktop Safari UA (Desktop unlocks full TikTok Live controls).
+    @Published var useDesktopMode: Bool = false
+
     /// Total dispatched actions (taps or scrolls) in the current session.
     @Published var actionCount: Int = 0
 
@@ -204,6 +207,15 @@ final class ClickerEngine: ObservableObject {
         webView?.load(URLRequest(url: ClickerDefaults.tiktokURL))
     }
 
+    func toggleDesktopMode() {
+        useDesktopMode.toggle()
+        guard let webView else { return }
+        webView.customUserAgent = useDesktopMode
+            ? ClickerDefaults.desktopSafariUserAgent
+            : ClickerDefaults.mobileSafariUserAgent
+        webView.reload()
+    }
+
     // MARK: - Idle Timer & Background Keepalive
 
     private func updateIdleTimer() {
@@ -235,20 +247,20 @@ final class ClickerEngine: ObservableObject {
         webView?.evaluateJavaScript("window.__streamTap && window.__streamTap.stop();", completionHandler: nil)
     }
 
-    private func clampedReticleCoords() -> (x: Double, y: Double)? {
+    private func normalizedReticleCoords() -> (nx: Double, ny: Double)? {
         guard let bounds = webView?.bounds, bounds.width > 0, bounds.height > 0 else {
             return nil
         }
-        let x = min(max(Double(reticlePosition.x), 1), Double(bounds.width) - 1)
-        let y = min(max(Double(reticlePosition.y), 1), Double(bounds.height) - 1)
-        return (x, y)
+        let nx = min(max(Double(reticlePosition.x) / Double(bounds.width), 0.005), 0.995)
+        let ny = min(max(Double(reticlePosition.y) / Double(bounds.height), 0.005), 0.995)
+        return (nx, ny)
     }
 
     private func startInPageTapEngine() {
-        guard let webView, let coords = clampedReticleCoords() else { return }
+        guard let webView, let coords = normalizedReticleCoords() else { return }
         let script = Self.bootstrapAndStartTapEngineScript(
-            x: coords.x,
-            y: coords.y,
+            nx: coords.nx,
+            ny: coords.ny,
             intervalMs: max(ClickerDefaults.minTapIntervalMs, tapIntervalMs),
             jitterMs: max(0, tapJitterMs),
             burst: max(ClickerDefaults.minBurstCount, min(ClickerDefaults.maxBurstCount, burstCount))
@@ -257,7 +269,7 @@ final class ClickerEngine: ObservableObject {
     }
 
     private func pushTapConfigIfRunning(force: Bool = false) {
-        guard isRunning, mode == .tap, let webView, let coords = clampedReticleCoords() else { return }
+        guard isRunning, mode == .tap, let webView, let coords = normalizedReticleCoords() else { return }
         let now = CFAbsoluteTimeGetCurrent()
         if !force && (now - lastConfigPushTime) < 0.04 {
             return
@@ -268,8 +280,8 @@ final class ClickerEngine: ObservableObject {
         let jitter = max(0, tapJitterMs)
         let burst = max(ClickerDefaults.minBurstCount, min(ClickerDefaults.maxBurstCount, burstCount))
         let updateJS = String(
-            format: "window.__streamTap && window.__streamTap.update(%.2f, %.2f, %.2f, %.2f, %d);",
-            coords.x, coords.y, interval, jitter, burst
+            format: "window.__streamTap && window.__streamTap.update(%.5f, %.5f, %.2f, %.2f, %d);",
+            coords.nx, coords.ny, interval, jitter, burst
         )
         webView.evaluateJavaScript(updateJS, completionHandler: nil)
     }
@@ -300,26 +312,26 @@ final class ClickerEngine: ObservableObject {
     }
 
     private func performScrollAction() {
-        guard let webView, let coords = clampedReticleCoords() else { return }
+        guard let webView, let coords = normalizedReticleCoords() else { return }
         actionCount += 1
         pulseToken &+= 1
-        let script = Self.autoScrollScript(x: coords.x, y: coords.y)
+        let script = Self.autoScrollScript(nx: coords.nx, ny: coords.ny)
         webView.evaluateJavaScript(script, completionHandler: nil)
     }
 
-    // MARK: - High-Speed In-Page Tap Engine (Zero Per-Tap IPC Overhead)
+    // MARK: - High-Speed In-Page Tap Engine (Viewport-Normalized & Anti-Freeze)
 
     static let statsHandlerName = "streamTapStats"
 
     private static func bootstrapAndStartTapEngineScript(
-        x: Double,
-        y: Double,
+        nx: Double,
+        ny: Double,
         intervalMs: Double,
         jitterMs: Double,
         burst: Int
     ) -> String {
-        let xStr = String(format: "%.2f", x)
-        let yStr = String(format: "%.2f", y)
+        let nxStr = String(format: "%.5f", nx)
+        let nyStr = String(format: "%.5f", ny)
         let intStr = String(format: "%.2f", intervalMs)
         let jitStr = String(format: "%.2f", jitterMs)
 
@@ -328,37 +340,47 @@ final class ClickerEngine: ObservableObject {
           if (!window.__streamTap) {
             var state = {
               running: false,
-              x: 0,
-              y: 0,
-              intervalMs: 30,
-              jitterMs: 5,
+              nx: 0.5,
+              ny: 0.5,
+              intervalMs: 45,
+              jitterMs: 4,
               burst: 1,
               timerId: null,
               statsTimerId: null,
               pendingCount: 0,
               cachedTarget: null,
-              cachedX: -1,
-              cachedY: -1,
-              touchSeq: 1
+              cachedNx: -1,
+              cachedNy: -1
             };
+
+            function resolveCoords() {
+              var vw = window.innerWidth || document.documentElement.clientWidth || 390;
+              var vh = window.innerHeight || document.documentElement.clientHeight || 844;
+              return { x: state.nx * vw, y: state.ny * vh };
+            }
 
             function getTarget(x, y) {
               if (
                 state.cachedTarget &&
                 state.cachedTarget.isConnected &&
-                Math.abs(state.cachedX - x) < 2 &&
-                Math.abs(state.cachedY - y) < 2
+                Math.abs(state.cachedNx - state.nx) < 0.005 &&
+                Math.abs(state.cachedNy - state.ny) < 0.005
               ) {
                 return state.cachedTarget;
               }
               var el = document.elementFromPoint(x, y) || document.body;
+              // Climb to nearest clickable button/role if hitting an inner SVG/span
+              if (el && el.closest) {
+                var clickable = el.closest('button, [role="button"], [data-e2e*="like"]');
+                if (clickable) el = clickable;
+              }
               state.cachedTarget = el;
-              state.cachedX = x;
-              state.cachedY = y;
+              state.cachedNx = state.nx;
+              state.cachedNy = state.ny;
               return el;
             }
 
-            function fireTap(tx, ty, syncRelease) {
+            function fireTap(tx, ty) {
               var target = getTarget(tx, ty);
               if (!target) return;
 
@@ -373,98 +395,19 @@ final class ClickerEngine: ObservableObject {
                 screenY: ty
               };
 
-              var touch = null;
-              if (typeof Touch !== 'undefined') {
-                try {
-                  state.touchSeq = (state.touchSeq + 1) % 100000;
-                  touch = new Touch({
-                    identifier: state.touchSeq,
-                    target: target,
-                    clientX: tx,
-                    clientY: ty,
-                    screenX: tx,
-                    screenY: ty,
-                    pageX: tx + window.scrollX,
-                    pageY: ty + window.scrollY,
-                    radiusX: 11.5,
-                    radiusY: 11.5,
-                    rotationAngle: 0,
-                    force: 0.55
-                  });
-                } catch (e) {}
-              }
-
-              if (touch && typeof TouchEvent !== 'undefined') {
-                try {
-                  target.dispatchEvent(new TouchEvent('touchstart', {
-                    bubbles: true,
-                    cancelable: true,
-                    composed: true,
-                    touches: [touch],
-                    targetTouches: [touch],
-                    changedTouches: [touch]
-                  }));
-                } catch (e) {}
-              }
-
+              // Lean, React-compatible event sequence (avoids flooding WebKit main thread)
               if (typeof PointerEvent !== 'undefined') {
                 target.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, common, {
-                  pointerId: 1,
-                  pointerType: 'touch',
-                  isPrimary: true,
-                  button: 0,
-                  buttons: 1,
-                  pressure: 0.5
+                  pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1, pressure: 0.5
+                })));
+                target.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, common, {
+                  pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, buttons: 0, pressure: 0
                 })));
               }
 
-              target.dispatchEvent(new MouseEvent('mousedown', Object.assign({}, common, {
-                button: 0,
-                buttons: 1
-              })));
-
-              function release() {
-                if (touch && typeof TouchEvent !== 'undefined') {
-                  try {
-                    target.dispatchEvent(new TouchEvent('touchend', {
-                      bubbles: true,
-                      cancelable: true,
-                      composed: true,
-                      touches: [],
-                      targetTouches: [],
-                      changedTouches: [touch]
-                    }));
-                  } catch (e) {}
-                }
-
-                if (typeof PointerEvent !== 'undefined') {
-                  target.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, common, {
-                    pointerId: 1,
-                    pointerType: 'touch',
-                    isPrimary: true,
-                    button: 0,
-                    buttons: 0,
-                    pressure: 0
-                  })));
-                }
-
-                target.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, common, {
-                  button: 0,
-                  buttons: 0
-                })));
-
-                target.dispatchEvent(new MouseEvent('click', Object.assign({}, common, {
-                  button: 0,
-                  buttons: 0,
-                  detail: 1
-                })));
-              }
-
-              if (syncRelease) {
-                release();
-              } else {
-                setTimeout(release, 10 + Math.floor(Math.random() * 14));
-              }
+              target.dispatchEvent(new MouseEvent('mousedown', Object.assign({}, common, { button: 0, buttons: 1 })));
+              target.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, common, { button: 0, buttons: 0 })));
+              target.dispatchEvent(new MouseEvent('click', Object.assign({}, common, { button: 0, buttons: 0, detail: 1 })));
             }
 
             function flushStats() {
@@ -481,19 +424,18 @@ final class ClickerEngine: ObservableObject {
             function tick() {
               if (!state.running) return;
 
-              var syncRelease = state.intervalMs < 25 || state.burst > 1;
+              var pos = resolveCoords();
               var tickStart = performance.now();
-              var maxBudgetMs = 7.0;
+              var maxBudgetMs = 5.0;
 
-              // Refresh cached target periodically in case DOM swapped underneath
-              if (state.pendingCount % 30 === 0) {
+              if (state.pendingCount % 25 === 0) {
                 state.cachedTarget = null;
               }
 
               for (var i = 0; i < state.burst; i++) {
-                var jx = state.jitterMs > 0 ? (Math.random() * 3.0 - 1.5) : 0;
-                var jy = state.jitterMs > 0 ? (Math.random() * 3.0 - 1.5) : 0;
-                fireTap(state.x + jx, state.y + jy, syncRelease);
+                var jx = state.jitterMs > 0 ? (Math.random() * 2.4 - 1.2) : 0;
+                var jy = state.jitterMs > 0 ? (Math.random() * 2.4 - 1.2) : 0;
+                fireTap(pos.x + jx, pos.y + jy);
                 state.pendingCount++;
                 if (i > 0 && (performance.now() - tickStart) >= maxBudgetMs) {
                   break;
@@ -501,28 +443,28 @@ final class ClickerEngine: ObservableObject {
               }
 
               var delay = state.intervalMs + (state.jitterMs > 0 ? Math.random() * state.jitterMs : 0);
-              state.timerId = setTimeout(tick, Math.max(0, delay));
+              state.timerId = setTimeout(tick, Math.max(4, delay));
             }
 
             window.__streamTap = {
-              start: function(x, y, intervalMs, jitterMs, burst) {
+              start: function(nx, ny, intervalMs, jitterMs, burst) {
                 this.stop();
-                state.x = x;
-                state.y = y;
+                state.nx = nx;
+                state.ny = ny;
                 state.intervalMs = Math.max(1, intervalMs);
                 state.jitterMs = Math.max(0, jitterMs);
                 state.burst = Math.max(1, Math.min(10, burst | 0));
                 state.cachedTarget = null;
                 state.running = true;
-                state.statsTimerId = setInterval(flushStats, 100);
+                state.statsTimerId = setInterval(flushStats, 120);
                 tick();
               },
-              update: function(x, y, intervalMs, jitterMs, burst) {
-                if (Math.abs(state.x - x) > 1 || Math.abs(state.y - y) > 1) {
+              update: function(nx, ny, intervalMs, jitterMs, burst) {
+                if (Math.abs(state.nx - nx) > 0.005 || Math.abs(state.ny - ny) > 0.005) {
                   state.cachedTarget = null;
                 }
-                state.x = x;
-                state.y = y;
+                state.nx = nx;
+                state.ny = ny;
                 state.intervalMs = Math.max(1, intervalMs);
                 state.jitterMs = Math.max(0, jitterMs);
                 state.burst = Math.max(1, Math.min(10, burst | 0));
@@ -542,20 +484,21 @@ final class ClickerEngine: ObservableObject {
             };
           }
 
-          window.__streamTap.start(\(xStr), \(yStr), \(intStr), \(jitStr), \(burst));
+          window.__streamTap.start(\(nxStr), \(nyStr), \(intStr), \(jitStr), \(burst));
         })();
         """
     }
 
-    private static func autoScrollScript(x: Double, y: Double) -> String {
-        let xStr = String(format: "%.2f", x)
-        let yStr = String(format: "%.2f", y)
+    private static func autoScrollScript(nx: Double, ny: Double) -> String {
+        let nxStr = String(format: "%.5f", nx)
+        let nyStr = String(format: "%.5f", ny)
 
         return """
         (function() {
-          var x = \(xStr);
-          var y = \(yStr);
-          var vh = window.innerHeight || document.documentElement.clientHeight || 800;
+          var vw = window.innerWidth || document.documentElement.clientWidth || 390;
+          var vh = window.innerHeight || document.documentElement.clientHeight || 844;
+          var x = \(nxStr) * vw;
+          var y = \(nyStr) * vh;
 
           function findScrollable(startEl) {
             var el = startEl;

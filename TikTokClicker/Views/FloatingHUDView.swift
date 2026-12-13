@@ -438,11 +438,11 @@ struct FloatingHUDView: View {
                     )
             )
 
-            // Bottom Utility Dock: Lock, Awake, BG + Browser Navigation
-            HStack(spacing: 6) {
+            // Bottom Utility Dock: Lock, Awake, BG, Web/Mob + Browser Navigation
+            HStack(spacing: 4.5) {
                 toggleChip(
                     icon: engine.isReticleLocked ? "lock.fill" : "lock.open.fill",
-                    label: engine.isReticleLocked ? "Locked" : "Aim",
+                    label: engine.isReticleLocked ? "Lock" : "Aim",
                     isActive: engine.isReticleLocked,
                     activeColor: Color.white
                 ) {
@@ -468,6 +468,16 @@ struct FloatingHUDView: View {
                 ) {
                     Haptics.light()
                     engine.runInBackground.toggle()
+                }
+
+                toggleChip(
+                    icon: engine.useDesktopMode ? "desktopcomputer" : "iphone",
+                    label: engine.useDesktopMode ? "Web" : "Mob",
+                    isActive: engine.useDesktopMode,
+                    activeColor: Color(red: 0.65, green: 0.55, blue: 1.0)
+                ) {
+                    Haptics.light()
+                    engine.toggleDesktopMode()
                 }
 
                 Spacer(minLength: 2)

@@ -23,6 +23,17 @@ struct WebViewContainer: UIViewRepresentable {
             WeakScriptMessageHandler(delegate: context.coordinator),
             name: ClickerEngine.statsHandlerName
         )
+        // Suppress TikTok's "Open in TikTok App" blocking popups so web Live works cleanly.
+        let dismissBannerJS = """
+        (function() {
+          var css = document.createElement('style');
+          css.textContent = '[data-e2e="launch-app-banner"], [class*="DivBottomBanner"], [class*="OpenAppBanner"] { display: none !important; }';
+          (document.head || document.documentElement).appendChild(css);
+        })();
+        """
+        userContentController.addUserScript(
+            WKUserScript(source: dismissBannerJS, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+        )
         configuration.userContentController = userContentController
 
         let preferences = WKWebpagePreferences()
