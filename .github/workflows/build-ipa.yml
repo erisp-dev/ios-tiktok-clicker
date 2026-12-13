@@ -1,0 +1,75 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Build TikTokClicker Unsigned IPA
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned iOS archive
+        run: |
+          xcodebuild archive \
+            -project TikTokClicker.xcodeproj \
+            -scheme TikTokClicker \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath build/TikTokClicker.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package unsigned IPA
+        run: |
+          rm -rf build/ipa TikTokClicker-unsigned.ipa
+          mkdir -p build/ipa/Payload
+          cp -R build/TikTokClicker.xcarchive/Products/Applications/TikTokClicker.app build/ipa/Payload/
+          (cd build/ipa && zip -r -9 ../../TikTokClicker-unsigned.ipa Payload)
+          ls -lh TikTokClicker-unsigned.ipa
+
+      - name: Upload IPA workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TikTokClicker-unsigned-ipa
+          path: TikTokClicker-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish unsigned IPA to latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f latest "${{ github.sha }}"
+          git push -f origin latest
+
+          RELEASE_NOTES="Automated unsigned iOS build of **StreamTap** (\`TikTokClicker\`) from commit \`${GITHUB_SHA::7}\`."
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest \
+              --title "StreamTap (Latest Unsigned Build)" \
+              --notes "$RELEASE_NOTES"
+            gh release upload latest TikTokClicker-unsigned.ipa --clobber
+          else
+            gh release create latest TikTokClicker-unsigned.ipa \
+              --title "StreamTap (Latest Unsigned Build)" \
+              --notes "$RELEASE_NOTES"
+          fi

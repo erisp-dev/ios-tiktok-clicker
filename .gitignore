@@ -1,0 +1,15 @@
+# Xcode / XcodeGen
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+build/
+*.ipa
+*.xcarchive
+.ipa-deploy/
+.DS_Store
+xcuserdata/
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
