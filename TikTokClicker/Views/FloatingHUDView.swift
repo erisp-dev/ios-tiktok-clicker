@@ -27,7 +27,12 @@ struct FloatingHUDView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: isCollapsed ? 24 : 20, style: .continuous)
-                .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                .stroke(
+                    engine.isTurboMode && engine.isRunning
+                        ? Color.orange.opacity(0.75)
+                        : Color.white.opacity(0.18),
+                    lineWidth: 1
+                )
         )
         .shadow(color: .black.opacity(0.45), radius: 14, x: 0, y: 6)
         .offset(clampedOffset)
@@ -40,7 +45,7 @@ struct FloatingHUDView: View {
     private var collapsedPill: some View {
         HStack(spacing: 10) {
             Circle()
-                .fill(engine.isRunning ? Color.green : Color.gray.opacity(0.7))
+                .fill(engine.isRunning ? (engine.isTurboMode ? Color.orange : Color.green) : Color.gray.opacity(0.7))
                 .frame(width: 8, height: 8)
 
             Button {
@@ -56,10 +61,17 @@ struct FloatingHUDView: View {
                     )
             }
 
-            Text("\(engine.actionCount)")
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundColor(.white.opacity(0.9))
-                .frame(minWidth: 28, alignment: .trailing)
+            VStack(alignment: .trailing, spacing: 0) {
+                Text("\(engine.actionCount)")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.95))
+                if engine.isRunning && engine.mode == .tap {
+                    Text("\(engine.currentCPS)/s")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(engine.isTurboMode ? .orange : .green)
+                }
+            }
+            .frame(minWidth: 34, alignment: .trailing)
 
             Button {
                 isCollapsed = false
@@ -77,7 +89,7 @@ struct FloatingHUDView: View {
 
     private var expandedPanel: some View {
         VStack(spacing: 10) {
-            // Header bar (drag handle + status + collapse)
+            // Header bar (drag handle + live CPS + counter + collapse)
             HStack(spacing: 8) {
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 12, weight: .semibold))
@@ -86,6 +98,18 @@ struct FloatingHUDView: View {
                 Text("StreamTap")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(.white)
+
+                if engine.isRunning && engine.mode == .tap {
+                    Text("\(engine.currentCPS) CPS")
+                        .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                        .foregroundColor(engine.isTurboMode ? .black : .white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            engine.isTurboMode ? Color.orange : Color.green.opacity(0.8),
+                            in: Capsule()
+                        )
+                }
 
                 Spacer()
 
@@ -163,7 +187,7 @@ struct FloatingHUDView: View {
                 .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
-            // Speed & Jitter Sliders
+            // Speed, Burst & Jitter Sliders
             if engine.mode == .tap {
                 VStack(spacing: 6) {
                     sliderRow(
@@ -171,7 +195,17 @@ struct FloatingHUDView: View {
                         valueText: "\(Int(engine.tapIntervalMs)) ms",
                         value: $engine.tapIntervalMs,
                         range: ClickerDefaults.minTapIntervalMs...ClickerDefaults.maxTapIntervalMs,
-                        step: 10
+                        step: 1
+                    )
+                    sliderRow(
+                        title: "Burst / Tick",
+                        valueText: "\(engine.burstCount)x",
+                        value: Binding(
+                            get: { Double(engine.burstCount) },
+                            set: { engine.burstCount = Int($0.rounded()) }
+                        ),
+                        range: Double(ClickerDefaults.minBurstCount)...Double(ClickerDefaults.maxBurstCount),
+                        step: 1
                     )
                     sliderRow(
                         title: "Jitter",
@@ -200,11 +234,20 @@ struct FloatingHUDView: View {
                 }
             }
 
-            // Bottom utility row: Lock reticle, Keep Awake, Browser nav
-            HStack(spacing: 8) {
+            // Bottom utility row: Turbo, Lock reticle, Keep Awake, Browser nav
+            HStack(spacing: 6) {
+                toggleChip(
+                    icon: "bolt.fill",
+                    label: "Turbo",
+                    isActive: engine.isTurboMode,
+                    activeColor: .orange
+                ) {
+                    engine.toggleTurboMode()
+                }
+
                 toggleChip(
                     icon: engine.isReticleLocked ? "lock.fill" : "lock.open.fill",
-                    label: engine.isReticleLocked ? "Locked" : "Unlock",
+                    label: engine.isReticleLocked ? "Lock" : "Free",
                     isActive: engine.isReticleLocked
                 ) {
                     engine.isReticleLocked.toggle()
@@ -218,7 +261,7 @@ struct FloatingHUDView: View {
                     engine.keepScreenAwake.toggle()
                 }
 
-                Spacer()
+                Spacer(minLength: 2)
 
                 iconButton("chevron.left", disabled: !engine.canGoBack) {
                     engine.goBack()
@@ -232,7 +275,7 @@ struct FloatingHUDView: View {
             }
         }
         .padding(12)
-        .frame(width: min(310, max(260, containerSize.width - 24)))
+        .frame(width: min(320, max(276, containerSize.width - 20)))
     }
 
     // MARK: - Subcomponents
@@ -255,7 +298,11 @@ struct FloatingHUDView: View {
                     .foregroundColor(.white)
             }
             Slider(value: value, in: range, step: step)
-                .tint(engine.mode == .tap ? Color(red: 1.0, green: 0.22, blue: 0.42) : .cyan)
+                .tint(
+                    engine.isTurboMode
+                        ? Color.orange
+                        : (engine.mode == .tap ? Color(red: 1.0, green: 0.22, blue: 0.42) : .cyan)
+                )
         }
     }
 
@@ -263,20 +310,21 @@ struct FloatingHUDView: View {
         icon: String,
         label: String,
         isActive: Bool,
+        activeColor: Color = Color.white.opacity(0.92),
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Image(systemName: icon)
                     .font(.system(size: 10, weight: .bold))
                 Text(label)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
             }
             .foregroundColor(isActive ? .black : .white.opacity(0.85))
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 7)
             .padding(.vertical, 5)
             .background(
-                isActive ? Color.white.opacity(0.92) : Color.white.opacity(0.12),
+                isActive ? activeColor : Color.white.opacity(0.12),
                 in: Capsule()
             )
         }
@@ -285,9 +333,9 @@ struct FloatingHUDView: View {
     private func iconButton(_ systemName: String, disabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.white.opacity(disabled ? 0.3 : 0.85))
-                .frame(width: 26, height: 26)
+                .frame(width: 24, height: 24)
                 .background(Color.white.opacity(0.10), in: Circle())
         }
         .disabled(disabled)

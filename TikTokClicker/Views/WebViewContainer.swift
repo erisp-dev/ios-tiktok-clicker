@@ -17,6 +17,14 @@ struct WebViewContainer: UIViewRepresentable {
         configuration.allowsAirPlayForMediaPlayback = true
         configuration.allowsPictureInPictureMediaPlayback = true
 
+        // Weak bridge avoids WKUserContentController retain cycle.
+        let userContentController = WKUserContentController()
+        userContentController.add(
+            WeakScriptMessageHandler(delegate: context.coordinator),
+            name: ClickerEngine.statsHandlerName
+        )
+        configuration.userContentController = userContentController
+
         let preferences = WKWebpagePreferences()
         preferences.allowsContentJavaScript = true
         configuration.defaultWebpagePreferences = preferences
@@ -42,11 +50,49 @@ struct WebViewContainer: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.configuration.userContentController.removeScriptMessageHandler(
+            forName: ClickerEngine.statsHandlerName
+        )
+    }
+
+    final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+        private weak var delegate: WKScriptMessageHandler?
+
+        init(delegate: WKScriptMessageHandler) {
+            self.delegate = delegate
+        }
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) {
+            delegate?.userContentController(userContentController, didReceive: message)
+        }
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         private let engine: ClickerEngine
 
         init(engine: ClickerEngine) {
             self.engine = engine
+        }
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) {
+            guard message.name == ClickerEngine.statsHandlerName else { return }
+            if let delta = message.body as? Int {
+                Task { @MainActor in
+                    engine.recordTapBatch(delta)
+                }
+            } else if let deltaNum = message.body as? NSNumber {
+                let delta = deltaNum.intValue
+                Task { @MainActor in
+                    engine.recordTapBatch(delta)
+                }
+            }
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -60,6 +106,7 @@ struct WebViewContainer: UIViewRepresentable {
             Task { @MainActor in
                 engine.isLoadingPage = false
                 engine.canGoBack = webView.canGoBack
+                engine.handleWebViewDidFinishNavigation()
             }
         }
 

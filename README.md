@@ -6,7 +6,7 @@ A pure SwiftUI + `WKWebView` iOS auto-clicker and auto-scroller for TikTok targe
 
 - **Full-Screen TikTok WebView:** Loads `https://www.tiktok.com` with a Mobile Safari User-Agent, persistent `WKWebsiteDataStore.default()` cookies/localStorage (login stays saved across restarts), and inline media playback enabled.
 - **Draggable 48×48pt Target Reticle:** Translucent crosshair overlay you can drag anywhere on screen to aim taps/swipes, with a **Lock** toggle so accidental touches pass through to TikTok while running.
-- **Tap Mode:** Dispatches realistic `touchstart`/`touchend`, `pointerdown`/`pointerup`, `mousedown`/`mouseup`, and `click` events with configurable interval (`30ms–2000ms`) + random jitter (`0–30ms`) and subtle coordinate micro-jitter.
+- **Ultra-Fast In-Page Tap Engine & ⚡ Turbo Mode:** Runs directly inside the WebView with zero per-tap Swift↔WebKit IPC overhead, DOM target caching, batched 10Hz stats reporting (live **CPS** readout), **1ms–2000ms** interval, **1x–10x multi-tap burst per tick**, optional **0–30ms** random jitter, and a one-tap **⚡ Turbo** preset (`1ms` × `10x` burst) with a 7ms/tick frame-budget guard so iOS stays responsive.
 - **Auto-Scroll Mode:** Smoothly advances to the next TikTok video every `3s–60s` (+ configurable random jitter `0–5s`).
 - **Collapsible Dark-Glass Floating HUD:** Draggable control pill with `Start/Stop`, `Tap / Scroll` mode switcher, speed & jitter sliders, action counter (tap to reset), reticle lock, keep-awake toggle, quick browser controls, and a minimize button.
 - **Keep Screen Awake:** Automatically toggles `UIApplication.shared.isIdleTimerDisabled` while active so your iPhone doesn't auto-lock during AFK sessions.
