@@ -30,12 +30,11 @@ GATT_CHRC_IFACE = "org.bluez.GattCharacteristic1"
 GATT_DESC_IFACE = "org.bluez.GattDescriptor1"
 LE_ADVERTISEMENT_IFACE = "org.bluez.LEAdvertisement1"
 
-# Standard HID Mouse Report Descriptor (Report ID 1: 3 buttons + X + Y)
+# Pure standard 4-byte HID Mouse Report Descriptor (Buttons, X, Y, Wheel — Report ID 0)
 HID_REPORT_MAP = [
     0x05, 0x01,  # Usage Page (Generic Desktop)
     0x09, 0x02,  # Usage (Mouse)
     0xA1, 0x01,  # Collection (Application)
-    0x85, 0x01,  #   Report ID (1)
     0x09, 0x01,  #   Usage (Pointer)
     0xA1, 0x00,  #   Collection (Physical)
     0x05, 0x09,  #     Usage Page (Buttons)
@@ -48,14 +47,15 @@ HID_REPORT_MAP = [
     0x81, 0x02,  #     Input (Data, Variable, Absolute)
     0x95, 0x01,  #     Report Count (1)
     0x75, 0x05,  #     Report Size (5)
-    0x81, 0x03,  #     Input (Constant) - 5 bit padding
+    0x81, 0x03,  #     Input (Constant)
     0x05, 0x01,  #     Usage Page (Generic Desktop)
     0x09, 0x30,  #     Usage (X)
     0x09, 0x31,  #     Usage (Y)
+    0x09, 0x38,  #     Usage (Wheel)
     0x15, 0x81,  #     Logical Minimum (-127)
     0x25, 0x7F,  #     Logical Maximum (127)
     0x75, 0x08,  #     Report Size (8)
-    0x95, 0x02,  #     Report Count (2)
+    0x95, 0x03,  #     Report Count (3)
     0x81, 0x06,  #     Input (Data, Variable, Relative)
     0xC0,        #   End Collection
     0xC0,        # End Collection
@@ -218,11 +218,13 @@ class Characteristic(dbus.service.Object):
 
     @dbus.service.method(GATT_CHRC_IFACE, in_signature="a{sv}", out_signature="ay")
     def ReadValue(self, options):
+        print(f"iPhone read {self.uuid} ({len(self.value)} bytes)", flush=True)
         return dbus.Array(self.value, signature="y")
 
     @dbus.service.method(GATT_CHRC_IFACE, in_signature="aya{sv}")
     def WriteValue(self, value, options):
         self.value = list(value)
+        print(f"iPhone wrote {self.uuid}: {[int(b) for b in self.value]}", flush=True)
 
     @dbus.service.method(GATT_CHRC_IFACE)
     def StartNotify(self):
@@ -281,6 +283,7 @@ class Descriptor(dbus.service.Object):
 
     @dbus.service.method(GATT_DESC_IFACE, in_signature="a{sv}", out_signature="ay")
     def ReadValue(self, options):
+        print(f"iPhone read descriptor {self.uuid}: {[int(b) for b in self.value]}", flush=True)
         return dbus.Array(self.value, signature="y")
 
 
@@ -312,18 +315,23 @@ class BLEMouseServer:
 
         # 1. HID Service (0x1812)
         hid = Service(self.bus, 0, "1812", True)
-        hid.add_characteristic(Characteristic(self.bus, 0, "2A4A", ["read"], hid, [0x11, 0x01, 0x00, 0x02]))
+        hid.add_characteristic(Characteristic(self.bus, 0, "2A4A", ["read"], hid, [0x11, 0x01, 0x00, 0x03]))
         hid.add_characteristic(Characteristic(self.bus, 1, "2A4B", ["read"], hid, HID_REPORT_MAP))
         hid.add_characteristic(Characteristic(self.bus, 2, "2A4C", ["write-without-response"], hid, [0x00]))
         hid.add_characteristic(Characteristic(self.bus, 3, "2A4E", ["read", "write-without-response"], hid, [0x01]))
         self.report_chrc = Characteristic(
-            self.bus, 4, "2A4D", ["encrypt-read", "notify"], hid, [0x00, 0x00, 0x00]
+            self.bus, 4, "2A4D", ["read", "notify"], hid, [0x00, 0x00, 0x00, 0x00]
         )
         self.report_chrc.add_descriptor(
-            Descriptor(self.bus, 0, "2908", ["encrypt-read"], self.report_chrc, [0x01, 0x01])
+            Descriptor(self.bus, 0, "2908", ["read"], self.report_chrc, [0x00, 0x01])
         )
         self.report_chrc.on_notify_change = self._on_notify_change
         hid.add_characteristic(self.report_chrc)
+        # Boot Mouse Input Report (0x2A33)
+        self.boot_chrc = Characteristic(
+            self.bus, 5, "2A33", ["read", "notify"], hid, [0x00, 0x00, 0x00]
+        )
+        hid.add_characteristic(self.boot_chrc)
         self.app.add_service(hid)
 
         # 2. Battery Service (0x180F)
@@ -350,6 +358,15 @@ class BLEMouseServer:
 
     def _on_notify_change(self, connected):
         self.connected = connected
+        if connected:
+            # Send a gentle visible wiggle so iOS immediately reveals the pointer
+            def _wake_cursor():
+                time.sleep(0.4)
+                for dx, dy in [(25, 0), (0, 25), (-25, 0), (0, -25)]:
+                    self.move(dx, dy)
+                    time.sleep(0.06)
+                print("Sent wake-cursor wiggle to iPhone!", flush=True)
+            threading.Thread(target=_wake_cursor, daemon=True).start()
         if self.on_status_change:
             GLib.idle_add(self.on_status_change, connected)
 
@@ -387,16 +404,15 @@ class BLEMouseServer:
     def move(self, dx, dy):
         dx = max(-127, min(127, int(dx))) & 0xFF
         dy = max(-127, min(127, int(dy))) & 0xFF
-        GLib.idle_add(self.report_chrc.send_report, [0x00, dx, dy])
+        GLib.idle_add(self.report_chrc.send_report, [0x00, dx, dy, 0x00])
+        GLib.idle_add(self.boot_chrc.send_report, [0x00, dx, dy])
 
     def auto_center(self, on_done=None):
         """Sweeps cursor to top-left (0,0) then moves directly to screen center."""
         def _seq():
-            # Reset to top-left corner
             for _ in range(10):
                 self.move(-120, -120)
                 time.sleep(0.015)
-            # Move to center of iPhone screen
             for _ in range(4):
                 self.move(52, 95)
                 time.sleep(0.015)
@@ -406,9 +422,11 @@ class BLEMouseServer:
 
     def single_click(self):
         def _tap():
-            GLib.idle_add(self.report_chrc.send_report, [0x01, 0x00, 0x00])
-            time.sleep(0.01)
-            GLib.idle_add(self.report_chrc.send_report, [0x00, 0x00, 0x00])
+            GLib.idle_add(self.report_chrc.send_report, [0x01, 0x00, 0x00, 0x00])
+            GLib.idle_add(self.boot_chrc.send_report, [0x01, 0x00, 0x00])
+            time.sleep(0.015)
+            GLib.idle_add(self.report_chrc.send_report, [0x00, 0x00, 0x00, 0x00])
+            GLib.idle_add(self.boot_chrc.send_report, [0x00, 0x00, 0x00])
             self.click_count += 1
         threading.Thread(target=_tap, daemon=True).start()
 
@@ -417,15 +435,16 @@ class BLEMouseServer:
         while True:
             if self.running_clicker and self.connected:
                 interval = max(0.010, 1.0 / max(1, self.cps))
-                hold = min(0.006, interval * 0.4)
-                # Micro-jiggle 1px every 40 clicks so iOS pointer never auto-hides or sleeps
+                hold = min(0.008, interval * 0.4)
                 dx = 0
                 if self.click_count > 0 and self.click_count % 40 == 0:
                     dx = jiggle_dir & 0xFF
                     jiggle_dir = -jiggle_dir
-                GLib.idle_add(self.report_chrc.send_report, [0x01, dx, 0x00])
+                GLib.idle_add(self.report_chrc.send_report, [0x01, dx, 0x00, 0x00])
+                GLib.idle_add(self.boot_chrc.send_report, [0x01, dx, 0x00])
                 time.sleep(hold)
-                GLib.idle_add(self.report_chrc.send_report, [0x00, 0x00, 0x00])
+                GLib.idle_add(self.report_chrc.send_report, [0x00, 0x00, 0x00, 0x00])
+                GLib.idle_add(self.boot_chrc.send_report, [0x00, 0x00, 0x00])
                 self.click_count += 1
                 time.sleep(max(0.004, interval - hold))
             else:
